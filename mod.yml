@@ -1,0 +1,395 @@
+name: Mod bauen
+on:
+  push:
+    paths: ['.github/workflows/mod.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Dateien anlegen
+        run: |
+          mkdir -p src/main/java/de/tierliste src/main/java/de/tierliste/mixin src/main/resources
+          cat > build.gradle <<'DATEIENDE'
+          plugins {
+              id 'fabric-loom' version '1.14-SNAPSHOT'
+          }
+
+          version = '1.1.0'
+          group = 'de.tierliste'
+
+          dependencies {
+              minecraft 'com.mojang:minecraft:1.21.11'
+              mappings loom.officialMojangMappings()
+              modImplementation 'net.fabricmc:fabric-loader:0.18.1'
+              modImplementation 'net.fabricmc.fabric-api:fabric-api:0.141.6+1.21.11'
+          }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+
+          tasks.withType(JavaCompile).configureEach {
+              options.encoding = 'UTF-8'
+              options.release = 21
+          }
+          DATEIENDE
+          cat > gradle.properties <<'DATEIENDE'
+          org.gradle.jvmargs=-Xmx2G
+          DATEIENDE
+          cat > settings.gradle <<'DATEIENDE'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          rootProject.name = 'tierliste-mod'
+          DATEIENDE
+          cat > src/main/java/de/tierliste/TierData.java <<'DATEIENDE'
+          package de.tierliste;
+
+          import com.google.gson.JsonElement;
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+
+          import java.util.HashMap;
+          import java.util.LinkedHashMap;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Map;
+
+          /** Liest die data.json der Website. Enthält keinen Minecraft-Code. */
+          public final class TierData {
+              /** Vom besten zum schlechtesten. */
+              public static final List<String> TIERS =
+                      List.of("HT1", "LT1", "HT2", "LT2", "HT3", "LT3", "HT4", "LT4", "HT5", "LT5");
+
+              public record Entry(String mode, String tier) {}
+
+              private final Map<String, Map<String, String>> players;
+
+              private TierData(Map<String, Map<String, String>> players) {
+                  this.players = players;
+              }
+
+              public static TierData empty() {
+                  return new TierData(Map.of());
+              }
+
+              public static TierData parse(String json) {
+                  Map<String, Map<String, String>> players = new HashMap<>();
+                  for (JsonElement element : JsonParser.parseString(json).getAsJsonObject().getAsJsonArray("players")) {
+                      JsonObject player = element.getAsJsonObject();
+                      Map<String, String> tiers = new LinkedHashMap<>();
+                      for (Map.Entry<String, JsonElement> tier : player.getAsJsonObject("tiers").entrySet()) {
+                          String value = tier.getValue().getAsString();
+                          if (TIERS.contains(value)) tiers.put(tier.getKey(), value);
+                      }
+                      players.put(player.get("name").getAsString().toLowerCase(Locale.ROOT), tiers);
+                  }
+                  return new TierData(players);
+              }
+
+              public int size() {
+                  return players.size();
+              }
+
+              /** mode = "best" zeigt das beste Tier aus allen Modi. Gibt null zurück, wenn es nichts gibt. */
+              public Entry find(String name, String mode) {
+                  Map<String, String> tiers = players.get(name.toLowerCase(Locale.ROOT));
+                  if (tiers == null || mode.equals("off")) return null;
+                  if (!mode.equals("best")) {
+                      String tier = tiers.get(mode);
+                      return tier == null ? null : new Entry(mode, tier);
+                  }
+                  Entry best = null;
+                  for (Map.Entry<String, String> e : tiers.entrySet()) {
+                      if (best == null || TIERS.indexOf(e.getValue()) < TIERS.indexOf(best.tier())) {
+                          best = new Entry(e.getKey(), e.getValue());
+                      }
+                  }
+                  return best;
+              }
+          }
+          DATEIENDE
+          cat > src/main/java/de/tierliste/TierMod.java <<'DATEIENDE'
+          package de.tierliste;
+
+          import com.google.gson.JsonObject;
+          import com.google.gson.JsonParser;
+          import com.mojang.brigadier.arguments.StringArgumentType;
+          import com.mojang.serialization.JsonOps;
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandManager;
+          import net.fabricmc.fabric.api.client.command.v2.ClientCommandRegistrationCallback;
+          import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.network.chat.ComponentSerialization;
+          import net.minecraft.network.chat.MutableComponent;
+          import org.slf4j.Logger;
+          import org.slf4j.LoggerFactory;
+
+          import java.io.IOException;
+          import java.net.URI;
+          import java.net.http.HttpClient;
+          import java.net.http.HttpRequest;
+          import java.net.http.HttpResponse;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.time.Duration;
+          import java.util.LinkedHashMap;
+          import java.util.Map;
+          import java.util.concurrent.ConcurrentHashMap;
+          import java.util.concurrent.Executors;
+          import java.util.concurrent.TimeUnit;
+
+          public class TierMod implements ClientModInitializer {
+              private static final Logger LOG = LoggerFactory.getLogger("tierliste");
+              private static final String DEFAULT_URL = "https://ciclip-blip.github.io/tierlist/data.json";
+
+              /** Symbole: normale Minecraft-Item-Texturen aus dem Spiel. */
+              private static final Map<String, String> ICONS = new LinkedHashMap<>();
+
+              static {
+                  ICONS.put("vanilla", "item/end_crystal");
+                  ICONS.put("uhc", "item/lava_bucket");
+                  ICONS.put("pot", "item/experience_bottle");
+                  ICONS.put("nethop", "item/netherite_helmet");
+                  ICONS.put("smp", "item/totem_of_undying");
+                  ICONS.put("sword", "item/diamond_sword");
+                  ICONS.put("axe", "item/diamond_axe");
+                  ICONS.put("mace", "item/mace");
+                  ICONS.put("bow", "item/bow");
+                  ICONS.put("og_vanilla", "item/golden_apple");
+                  ICONS.put("manhunt", "item/compass_00");
+                  ICONS.put("bed", "block/red_wool");
+                  ICONS.put("trident", "item/trident");
+                  ICONS.put("dia_smp", "item/diamond_chestplate");
+                  ICONS.put("dia_vanilla", "item/diamond");
+                  ICONS.put("debuff", "item/fermented_spider_eye");
+                  ICONS.put("creeper", "item/gunpowder");
+                  ICONS.put("speed", "item/sugar");
+                  ICONS.put("minecart", "item/minecart");
+                  ICONS.put("elytra", "item/elytra");
+              }
+
+              private static final Map<String, Component> ICON_CACHE = new ConcurrentHashMap<>();
+              private static volatile TierData data = TierData.empty();
+              private static volatile String mode = "best";
+              private static String url = DEFAULT_URL;
+
+              @Override
+              public void onInitializeClient() {
+                  loadConfig();
+
+                  var scheduler = Executors.newSingleThreadScheduledExecutor(task -> {
+                      Thread thread = new Thread(task, "tierliste-update");
+                      thread.setDaemon(true);
+                      return thread;
+                  });
+                  HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
+                  scheduler.scheduleWithFixedDelay(() -> update(http), 0, 30, TimeUnit.SECONDS);
+
+                  ClientCommandRegistrationCallback.EVENT.register((dispatcher, registries) -> dispatcher.register(
+                          ClientCommandManager.literal("tiers")
+                                  .executes(context -> {
+                                      context.getSource().sendFeedback(Component.literal(
+                                              "Tierliste: " + data.size() + " Spieler geladen, Anzeige: " + mode
+                                                      + ". Ändern mit /tiers <best|off|sword|...>"));
+                                      return 1;
+                                  })
+                                  .then(ClientCommandManager.argument("modus", StringArgumentType.word())
+                                          .suggests((context, builder) -> {
+                                              builder.suggest("best");
+                                              builder.suggest("off");
+                                              ICONS.keySet().forEach(builder::suggest);
+                                              return builder.buildFuture();
+                                          })
+                                          .executes(context -> {
+                                              String value = StringArgumentType.getString(context, "modus");
+                                              if (!value.equals("best") && !value.equals("off") && !ICONS.containsKey(value)) {
+                                                  context.getSource().sendFeedback(Component.literal("Unbekannter Modus: " + value));
+                                                  return 0;
+                                              }
+                                              mode = value;
+                                              saveConfig();
+                                              context.getSource().sendFeedback(Component.literal("Anzeige: " + value));
+                                              return 1;
+                                          }))));
+              }
+
+              /** Text vor dem Spielernamen oder null. */
+              public static Component prefix(String playerName) {
+                  TierData.Entry entry = data.find(playerName, mode);
+                  if (entry == null) return null;
+                  int color = switch (entry.tier().charAt(2)) {
+                      case '1' -> 0xFFD44D;
+                      case '2' -> 0xCBD5E1;
+                      case '3' -> 0xE59A5B;
+                      default -> 0x9AA4B8;
+                  };
+                  MutableComponent text = Component.empty();
+                  Component icon = icon(entry.mode());
+                  if (icon != null) text.append(icon).append(Component.literal(" "));
+                  text.append(Component.literal(entry.tier()).withColor(color));
+                  text.append(Component.literal(" | ").withColor(0x777777));
+                  return text;
+              }
+
+              private static Component icon(String modeKey) {
+                  String sprite = ICONS.get(modeKey);
+                  if (sprite == null) return null;
+                  return ICON_CACHE.computeIfAbsent(modeKey, key -> {
+                      JsonObject json = new JsonObject();
+                      json.addProperty("type", "object");
+                      json.addProperty("atlas", sprite.startsWith("block/") ? "minecraft:blocks" : "minecraft:items");
+                      json.addProperty("sprite", "minecraft:" + sprite);
+                      // Weiß, damit das Symbol nicht eingefärbt wird.
+                      json.addProperty("color", "white");
+                      return ComponentSerialization.CODEC.parse(JsonOps.INSTANCE, json).result()
+                              .orElseGet(Component::empty);
+                  });
+              }
+
+              private static void update(HttpClient http) {
+                  try {
+                      HttpRequest request = HttpRequest.newBuilder(URI.create(url + "?t=" + System.currentTimeMillis()))
+                              .timeout(Duration.ofSeconds(15))
+                              .build();
+                      HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+                      if (response.statusCode() != 200) {
+                          LOG.warn("Tierliste nicht erreichbar: HTTP {}", response.statusCode());
+                          return;
+                      }
+                      data = TierData.parse(response.body());
+                  } catch (Exception e) {
+                      // Alte Daten behalten; beim nächsten Durchlauf neu versuchen.
+                      LOG.warn("Tierliste konnte nicht geladen werden: {}", e.toString());
+                  }
+              }
+
+              private static Path configFile() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("tierliste.json");
+              }
+
+              private static void loadConfig() {
+                  try {
+                      if (!Files.exists(configFile())) {
+                          saveConfig();
+                          return;
+                      }
+                      JsonObject json = JsonParser.parseString(Files.readString(configFile())).getAsJsonObject();
+                      if (json.has("url")) url = json.get("url").getAsString();
+                      if (json.has("mode")) mode = json.get("mode").getAsString();
+                  } catch (Exception e) {
+                      LOG.warn("Konfiguration fehlerhaft, nutze Standardwerte: {}", e.toString());
+                  }
+              }
+
+              private static void saveConfig() {
+                  JsonObject json = new JsonObject();
+                  json.addProperty("url", url);
+                  json.addProperty("mode", mode);
+                  try {
+                      Files.writeString(configFile(), json.toString());
+                  } catch (IOException e) {
+                      LOG.warn("Konfiguration nicht gespeichert: {}", e.toString());
+                  }
+              }
+          }
+          DATEIENDE
+          cat > src/main/java/de/tierliste/mixin/PlayerMixin.java <<'DATEIENDE'
+          package de.tierliste.mixin;
+
+          import de.tierliste.TierMod;
+          import net.minecraft.network.chat.Component;
+          import net.minecraft.world.entity.player.Player;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** Hängt das Tier vor den Namen, der über dem Kopf steht. */
+          @Mixin(Player.class)
+          public abstract class PlayerMixin {
+              @Inject(method = "getDisplayName", at = @At("RETURN"), cancellable = true)
+              private void tierliste$addTier(CallbackInfoReturnable<Component> cir) {
+                  Player self = (Player) (Object) this;
+                  if (!self.level().isClientSide()) return;
+                  Component prefix = TierMod.prefix(self.getScoreboardName());
+                  if (prefix != null) {
+                      cir.setReturnValue(Component.empty().append(prefix).append(cir.getReturnValue()));
+                  }
+              }
+          }
+          DATEIENDE
+          cat > src/main/java/de/tierliste/mixin/TabMixin.java <<'DATEIENDE'
+          package de.tierliste.mixin;
+
+          import de.tierliste.TierMod;
+          import net.minecraft.client.gui.components.PlayerTabOverlay;
+          import net.minecraft.client.multiplayer.PlayerInfo;
+          import net.minecraft.network.chat.Component;
+          import org.spongepowered.asm.mixin.Mixin;
+          import org.spongepowered.asm.mixin.injection.At;
+          import org.spongepowered.asm.mixin.injection.Inject;
+          import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
+
+          /** Zeigt das Tier auch in der Tab-Liste neben dem Namen. */
+          @Mixin(PlayerTabOverlay.class)
+          public abstract class TabMixin {
+              @Inject(method = "getNameForDisplay", at = @At("RETURN"), cancellable = true)
+              private void tierliste$addTier(PlayerInfo info, CallbackInfoReturnable<Component> cir) {
+                  Component prefix = TierMod.prefix(info.getProfile().name());
+                  if (prefix != null) {
+                      cir.setReturnValue(Component.empty().append(prefix).append(cir.getReturnValue()));
+                  }
+              }
+          }
+          DATEIENDE
+          cat > src/main/resources/fabric.mod.json <<'DATEIENDE'
+          {
+            "schemaVersion": 1,
+            "id": "tierliste",
+            "version": "1.1.0",
+            "name": "Tierliste",
+            "description": "Zeigt die Tiers anderer Spieler neben ihrem Namen und in der Tab-Liste.",
+            "environment": "client",
+            "entrypoints": { "client": ["de.tierliste.TierMod"] },
+            "mixins": ["tierliste.mixins.json"],
+            "depends": {
+              "fabricloader": ">=0.18.0",
+              "minecraft": "1.21.11",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          DATEIENDE
+          cat > src/main/resources/tierliste.mixins.json <<'DATEIENDE'
+          {
+            "required": true,
+            "package": "de.tierliste.mixin",
+            "compatibilityLevel": "JAVA_21",
+            "client": ["PlayerMixin", "TabMixin"],
+            "injectors": { "defaultRequire": 1 }
+          }
+          DATEIENDE
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.2.1'
+      - name: Mod bauen
+        run: gradle build --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tierliste-mod
+          path: build/libs/tierliste-mod-1.1.0.jar
+          if-no-files-found: error
